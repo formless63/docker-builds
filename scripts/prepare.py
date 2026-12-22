@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -21,6 +22,27 @@ def image_revision(target, source):
     return subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
 
 
+def final_cmd(dockerfile):
+    """Return the CMD the last build stage runs with, following parent stages."""
+    lines = [line for line in dockerfile.splitlines() if not line.lstrip().startswith('#')]
+    stages, stage = {}, None
+    # Join continuations first so HEALTHCHECK's own CMD is never mistaken for the image's.
+    for line in re.sub(r'\\[ \t]*\n', ' ', '\n'.join(lines)).splitlines():
+        instruction, _, value = line.strip().partition(' ')
+        if instruction.upper() == 'FROM':
+            words = [word for word in value.split() if not word.startswith('--')]
+            stage = {'parent': stages.get(words[0].lower()), 'cmd': None}
+            if len(words) == 3 and words[1].upper() == 'AS':
+                stages[words[2].lower()] = stage
+        elif instruction.upper() == 'CMD' and stage:
+            stage['cmd'] = line.strip()
+    while stage and not stage['cmd']:
+        stage = stage['parent']
+    if not stage:
+        raise ValueError('Upstream final stage has no CMD; review notice integration before building')
+    return stage['cmd']
+
+
 def prepare(target, source, definitions):
     community = source / '.community'
     community.mkdir(exist_ok=True)
@@ -37,7 +59,9 @@ def prepare(target, source, definitions):
             raise ValueError('Upstream added ENTRYPOINT; review notice integration before building')
         shutil.copyfile(definitions / 'dockerfiles/supersync/notice.sh', community / 'notice.sh')
         dockerfile = community / 'Dockerfile'
-        dockerfile.write_text(original + '\nCOPY --chmod=755 .community/notice.sh /usr/local/bin/community-notice\nENTRYPOINT ["/usr/local/bin/community-notice"]\n')
+        # Setting ENTRYPOINT resets a CMD inherited from a parent stage, so restate it.
+        dockerfile.write_text(original + '\nCOPY --chmod=755 .community/notice.sh /usr/local/bin/community-notice\n'
+                              'ENTRYPOINT ["/usr/local/bin/community-notice"]\n' + final_cmd(original) + '\n')
     else:
         dockerfile = source / ('browser/Dockerfile' if target == 'maxun-browser' else 'Dockerfile')
     # Upstream COPY . must never sweep in our nested checkout or Git metadata.

@@ -59,6 +59,26 @@ class UpstreamCompatibility(unittest.TestCase):
             self.assertIn('ENTRYPOINT ["/usr/local/bin/community-notice"]', generated)
             self.assertIn('_build', (source / '.dockerignore').read_text())
 
+    def test_supersync_adapter_restates_cmd_inherited_from_parent_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            upstream = source / 'packages/super-sync-server'
+            upstream.mkdir(parents=True)
+            cmd = 'CMD ["sh", "-c", "exec node dist/src/index.js"]'
+            (upstream / 'Dockerfile').write_text(
+                'FROM --platform=$BUILDPLATFORM node:24 AS web\nCMD ["wrong"]\n'
+                f'FROM node:24-alpine AS runtime\n{cmd}\n'
+                'HEALTHCHECK --interval=30s \\\n  CMD wget http://localhost/health || exit 1\n'
+                'FROM runtime AS bundle\nCMD ["bundle"]\n'
+                '# Default target\nFROM runtime AS production\n')
+            generated = load('prepare').prepare('supersync', source, ROOT).read_text()
+            self.assertTrue(generated.endswith(
+                f'ENTRYPOINT ["/usr/local/bin/community-notice"]\n{cmd}\n'))
+
+    def test_missing_upstream_cmd_requires_review(self):
+        with self.assertRaises(ValueError):
+            load('prepare').final_cmd('FROM node:24 AS web\nCMD ["web"]\nFROM node:24-alpine\n')
+
     def test_new_upstream_entrypoint_requires_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
